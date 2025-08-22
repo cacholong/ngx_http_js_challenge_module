@@ -1,0 +1,3 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: ngx_cache_purge
+Source: https://github.com/simon987/ngx_http_js_challenge_module

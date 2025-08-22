@@ -1,0 +1,292 @@
+Index: b/ngx_http_js_challenge.c
+===================================================================
+--- a/ngx_http_js_challenge.c
++++ b/ngx_http_js_challenge.c
+@@ -27,6 +27,20 @@
+ 
+ #define DEFAULT_TITLE "Verifying your browser..."
+ 
++#define WHITELIST_MAX_LENGTH 1024
++
++// Handle IPv4 ranges
++typedef struct {
++    uint32_t addr;
++    uint32_t mask;
++} network_info_t;
++
++// Handle IPv6 ranges
++typedef struct {
++    struct in6_addr cidr;
++    uint32_t mask;
++} network_info6_t;
++
+ typedef struct {
+     ngx_flag_t enabled;
+     ngx_uint_t bucket_duration;
+@@ -34,6 +48,11 @@ typedef struct {
+     ngx_str_t html_path;
+     ngx_str_t title;
+     char *html;
++    ngx_str_t whitelist_path;
++    size_t whitelist_length;
++    network_info_t* whitelist;
++    size_t whitelist_length6;
++    network_info6_t* whitelist6;
+ } ngx_http_js_challenge_loc_conf_t;
+ 
+ static ngx_int_t ngx_http_js_challenge(ngx_conf_t *cf);
+@@ -88,6 +107,14 @@ static ngx_command_t ngx_http_js_challen
+                 offsetof(ngx_http_js_challenge_loc_conf_t, title),
+                 NULL
+         },
++        {
++                ngx_string("js_challenge_whitelist"),
++                NGX_HTTP_LOC_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_TAKE1,
++                ngx_conf_set_str_slot,
++                NGX_HTTP_LOC_CONF_OFFSET,
++                offsetof(ngx_http_js_challenge_loc_conf_t, whitelist_path),
++                NULL
++        },
+         ngx_null_command
+ };
+ 
+@@ -133,11 +160,90 @@ static void *ngx_http_js_challenge_creat
+     conf->secret = (ngx_str_t) {0, NULL};
+     conf->bucket_duration = NGX_CONF_UNSET_UINT;
+     conf->enabled = NGX_CONF_UNSET;
++    conf->whitelist_length = 0;
++    conf->whitelist = NULL;
++    conf->whitelist_length6 = 0;
++    conf->whitelist6 = NULL;
+ 
+     return conf;
+ }
+ 
+ 
++static size_t load_whitelist(const char* file, ngx_http_js_challenge_loc_conf_t *cf, ngx_conf_t *conf)
++{
++    //ngx_conf_log_error(NGX_LOG_WARN, conf, 0, "[js-challenge]: loading whitelist");
++
++    // Load whitelist
++    FILE* fp = NULL;
++    char* linebuf = NULL;
++
++    // Open whitelist file
++    if ((fp = fopen(file, "r")) == NULL) {
++        // Cannot open file (log?)
++        return 0;
++    }
++
++    // Allocate 1KB for a line
++    linebuf = malloc(1024);
++    if (!linebuf) {
++        // Allocation failed (log?)
++        return 0;
++    }
++
++    // Read file line by line
++    char cidr_ip[INET6_ADDRSTRLEN];
++    uint32_t prefix_length;
++    while (fgets(linebuf, 1024, fp) != NULL && (cf->whitelist_length < WHITELIST_MAX_LENGTH || cf->whitelist_length6 < WHITELIST_MAX_LENGTH)) {
++        // Skip empty lines or starting with #
++        if(strlen(linebuf) == 0 || linebuf[0] == '#') {
++            continue;
++        }
++
++        // Parse cidr notation
++	sscanf(linebuf, "%[^/]/%d", cidr_ip, &prefix_length);
++
++	//ngx_log_error(NGX_LOG_WARN, conf->log, 0, "[js-challenge] whitelist: processing: %s %d", cidr_ip, prefix_length);
++
++	// IPv4 address?
++	struct in_addr cidr4;
++        if (cf->whitelist_length < WHITELIST_MAX_LENGTH && inet_pton(AF_INET, cidr_ip, &cidr4) == 1) {
++            // Valid IPv4 range
++	    //ngx_log_error(NGX_LOG_WARN, conf->log, 0, "[js-challenge] whitelist: valid ipv4 address");
++
++	    // Store range data
++	    cf->whitelist[cf->whitelist_length].mask = (0xFFFFFFFF >> (32 - prefix_length)) & 0xFFFFFFFF;
++	    cf->whitelist[cf->whitelist_length].addr = cidr4.s_addr & cf->whitelist[cf->whitelist_length].mask;
++
++	    cf->whitelist_length++;
++	    continue;
++	}
++
++	// IPv6 address?
++        if (cf->whitelist_length6 < WHITELIST_MAX_LENGTH && inet_pton(AF_INET6, cidr_ip, &cf->whitelist6[cf->whitelist_length6].cidr) == 1) {
++            // Valid IPv6 range
++	    //ngx_log_error(NGX_LOG_WARN, conf->log, 0, "[js-challenge] whitelist: valid ipv6 address");
++
++	    // Store valid data
++	    cf->whitelist6[cf->whitelist_length6].mask = prefix_length;
++
++	    cf->whitelist_length6++;
++	    continue;
++	}
++
++	// Not a valid ipv4 / ipv6 range (log?)
++	ngx_log_error(NGX_LOG_WARN, conf->log, 0, "[js-challenge] whitelist: invalid range: %s", linebuf);
++    }
++
++    ngx_log_error(NGX_LOG_WARN, conf->log, 0, "[js-challenge] whitelist loaded: ipv4 ranges (%d), ipv6 ranges (%d)", cf->whitelist_length, cf->whitelist_length6);
++
++    // Freeing up resources
++    free(linebuf);
++    fclose(fp);
++
++    return 0;
++}
++
++
+ static char *ngx_http_js_challenge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child) {
+     ngx_http_js_challenge_loc_conf_t *prev = parent;
+     ngx_http_js_challenge_loc_conf_t *conf = child;
+@@ -147,9 +253,10 @@ static char *ngx_http_js_challenge_merge
+     ngx_conf_merge_str_value(conf->secret, prev->secret, DEFAULT_SECRET)
+     ngx_conf_merge_str_value(conf->html_path, prev->html_path, NULL)
+     ngx_conf_merge_str_value(conf->title, prev->title, DEFAULT_TITLE)
++    ngx_conf_merge_str_value(conf->whitelist_path, prev->whitelist_path, NULL)
+ 
+     if (conf->bucket_duration < 1) {
+-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "bucket_duration must be equal or more than 1");
++        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "[js-challenge]: bucket_duration must be equal or more than 1");
+         return NGX_CONF_ERROR;
+     }
+ 
+@@ -167,7 +274,7 @@ static char *ngx_http_js_challenge_merge
+ 
+         int fd = open(path, O_RDONLY, 0);
+         if (fd < 0) {
+-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "js_challenge_html: Could not open file '%s': %s", path,
++            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "[js-challenge]: js_challenge_html: Could not open file '%s': %s", path,
+                                strerror(errno));
+             close(fd);
+             return NGX_CONF_ERROR;
+@@ -178,12 +285,30 @@ static char *ngx_http_js_challenge_merge
+         *(conf->html+ret) = '\0';
+         close(fd);
+         if (ret < 0) {
+-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "js_challenge_html: Could not read file '%s': %s", path,
++            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "[js-challenge]: js_challenge_html: Could not read file '%s': %s", path,
+                                strerror(errno));
+             return NGX_CONF_ERROR;
+         }
+     }
+ 
++    if (conf->whitelist_path.data == NULL) {
++        conf->whitelist_length = 0;
++        conf->whitelist_length6 = 0;
++    } else if (conf->enabled) {
++
++        // Allocate memory
++	conf->whitelist = ngx_palloc(cf->pool, WHITELIST_MAX_LENGTH * sizeof(network_info_t));
++	conf->whitelist6 = ngx_palloc(cf->pool, WHITELIST_MAX_LENGTH * sizeof(network_info6_t));
++
++        // Fetch path
++	char path[PATH_MAX];
++	memcpy(path, conf->whitelist_path.data, conf->whitelist_path.len);
++	*(path + conf->whitelist_path.len) = '\0';
++
++        // Load ranges from file
++	load_whitelist(path, conf, cf);
++    }
++
+     return NGX_CONF_OK;
+ }
+ 
+@@ -334,11 +459,68 @@ int get_cookie(ngx_http_request_t *r, ng
+     return -1;
+ }
+ 
++static ngx_int_t ip_whitelist_hit(ngx_http_request_t* r, ngx_http_js_challenge_loc_conf_t* conf)
++{
++    // Fetch ip address from request
++    char ipstr[INET6_ADDRSTRLEN];
++
++    // Convert ngx_str_t to C string
++    memset(ipstr, 0, sizeof(ipstr));
++    ngx_snprintf((u_char*)ipstr, sizeof(ipstr), "%V", &r->connection->addr_text);
++
++    //ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "[js-challenge]: whitelist hit: ip: %s", ipstr);
++
++    // Check for ipv4 address
++    struct in_addr ipv4;
++    if (inet_pton(AF_INET, ipstr, &ipv4) == 1) {
++
++        // Iterate throught the IPv4 whitelist
++        for (size_t i = 0; i < conf->whitelist_length; ++i) {
++            if ((ipv4.s_addr & conf->whitelist[i].mask) == conf->whitelist[i].addr) {
++                return 1;
++	    }
++	}
++    }
++
++    // Check for ipv6 address
++    struct in6_addr ipv6;
++    if (inet_pton(AF_INET6, ipstr, &ipv6) == 1) {
++
++        // Iterate throught the IPv6 whitelist
++        for (size_t i = 0; i < conf->whitelist_length6; ++i) {
++
++            // Check the bytes to compare
++	    int bytes_to_compare = conf->whitelist6[i].mask / 8;
++	    int bits_to_compare = conf->whitelist6[i].mask % 8;
++
++	    // Compare the first bytes
++	    if (memcmp(&ipv6, &conf->whitelist6[i].cidr.s6_addr, bytes_to_compare) != 0) {
++		// Not in range
++		continue;
++	    }
++
++	    // Check the remaining bits
++	    if (bits_to_compare > 0) {
++		unsigned char mask = (0xFF << (8 - bits_to_compare)) & 0xFF;
++		if ((ipv6.s6_addr[bytes_to_compare] & mask) != (conf->whitelist6[i].cidr.s6_addr[bytes_to_compare] & mask)) {
++		    // Not in range
++                    continue;
++		}
++	    }
++
++	    // IPv6 address is in range
++	    return 1;
++	}
++    }
++
++    return 0;
++}
++
+ static ngx_int_t ngx_http_js_challenge_handler(ngx_http_request_t *r) {
+ 
+     ngx_http_js_challenge_loc_conf_t *conf = ngx_http_get_module_loc_conf(r, ngx_http_js_challenge_module);
+ 
+-    if (!conf->enabled) {
++    if ( !conf->enabled || (conf->enabled && ip_whitelist_hit(r, conf))) {
+         return NGX_DECLINED;
+     }
+ 
+@@ -353,14 +535,14 @@ static ngx_int_t ngx_http_js_challenge_h
+     int ret = get_cookie(r, &cookie_name, &response);
+ 
+     if (ret < 0) {
+-         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "[ js challenge log ] sending challenge... ");
++         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "[js-challenge] sending challenge... ");
+          return serve_challenge(r, challenge, conf->html, conf->title);
+     }
+ 
+     get_challenge_string(bucket, addr, conf->secret, challenge);
+ 
+     if (verify_response(response, challenge) != 0) {
+-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "[ js challenge log ] wrong/expired cookie (res=%s), sending challenge...", response.data);
++        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "[js-challenge] wrong/expired cookie (res=%s), sending challenge...", response.data);
+         return serve_challenge(r, challenge, conf->html, conf->title);
+     }
+ 
+@@ -378,7 +560,7 @@ static ngx_int_t ngx_http_js_challenge(n
+ 
+     h = ngx_array_push(&main_conf->phases[NGX_HTTP_PRECONTENT_PHASE].handlers);
+     if (h == NULL) {
+-        ngx_log_error(NGX_LOG_ERR, cf->log, 0, "null");
++        ngx_log_error(NGX_LOG_ERR, cf->log, 0, "[js-challenge]: null");
+         return NGX_ERROR;
+     }
+ 

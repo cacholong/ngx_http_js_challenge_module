@@ -1,0 +1,18 @@
+Source: libnginx-mod-http-js-challenge
+Section: httpd
+Priority: optional
+Maintainer: Matthijs Möhlmann <matthijs@cacholong.nl>
+Build-Depends: debhelper-compat (= 13),
+               dh-sequence-nginx,
+               nginx-abi-1.22.1-7,
+Standards-Version: 4.6.2
+Homepage: https://github.com/simon987/ngx_http_js_challenge_module
+Rules-Requires-Root: no
+
+Package: libnginx-mod-http-js-challenge
+Architecture: any
+Multi-Arch: foreign
+Depends: ${misc:Depends}, ${shlibs:Depends},
+Recommends: nginx
+Description: Add js-challenge support (like cloudflare)
+ Add js-challenge support (like cloudflare)
