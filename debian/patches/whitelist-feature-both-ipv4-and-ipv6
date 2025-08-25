@@ -1,5 +1,3 @@
-Index: b/ngx_http_js_challenge.c
-===================================================================
 --- a/ngx_http_js_challenge.c
 +++ b/ngx_http_js_challenge.c
 @@ -27,6 +27,20 @@
@@ -23,7 +21,7 @@ Index: b/ngx_http_js_challenge.c
  typedef struct {
      ngx_flag_t enabled;
      ngx_uint_t bucket_duration;
-@@ -34,6 +48,11 @@ typedef struct {
+@@ -34,6 +48,11 @@
      ngx_str_t html_path;
      ngx_str_t title;
      char *html;
@@ -35,7 +33,7 @@ Index: b/ngx_http_js_challenge.c
  } ngx_http_js_challenge_loc_conf_t;
  
  static ngx_int_t ngx_http_js_challenge(ngx_conf_t *cf);
-@@ -88,6 +107,14 @@ static ngx_command_t ngx_http_js_challen
+@@ -88,6 +107,14 @@
                  offsetof(ngx_http_js_challenge_loc_conf_t, title),
                  NULL
          },
@@ -50,7 +48,7 @@ Index: b/ngx_http_js_challenge.c
          ngx_null_command
  };
  
-@@ -133,11 +160,90 @@ static void *ngx_http_js_challenge_creat
+@@ -133,11 +160,90 @@
      conf->secret = (ngx_str_t) {0, NULL};
      conf->bucket_duration = NGX_CONF_UNSET_UINT;
      conf->enabled = NGX_CONF_UNSET;
@@ -89,7 +87,7 @@ Index: b/ngx_http_js_challenge.c
 +    uint32_t prefix_length;
 +    while (fgets(linebuf, 1024, fp) != NULL && (cf->whitelist_length < WHITELIST_MAX_LENGTH || cf->whitelist_length6 < WHITELIST_MAX_LENGTH)) {
 +        // Skip empty lines or starting with #
-+        if(strlen(linebuf) == 0 || linebuf[0] == '#') {
++        if (strlen(linebuf) == 0 || linebuf[0] == '\n' || linebuf[0] == '#') {
 +            continue;
 +        }
 +
@@ -105,8 +103,8 @@ Index: b/ngx_http_js_challenge.c
 +	    //ngx_log_error(NGX_LOG_WARN, conf->log, 0, "[js-challenge] whitelist: valid ipv4 address");
 +
 +	    // Store range data
-+	    cf->whitelist[cf->whitelist_length].mask = (0xFFFFFFFF >> (32 - prefix_length)) & 0xFFFFFFFF;
-+	    cf->whitelist[cf->whitelist_length].addr = cidr4.s_addr & cf->whitelist[cf->whitelist_length].mask;
++	    cf->whitelist[cf->whitelist_length].mask = (0xFFFFFFFF << (32 - prefix_length)) & 0xFFFFFFFF;
++	    cf->whitelist[cf->whitelist_length].addr = ntohl(cidr4.s_addr) & cf->whitelist[cf->whitelist_length].mask;
 +
 +	    cf->whitelist_length++;
 +	    continue;
@@ -141,7 +139,7 @@ Index: b/ngx_http_js_challenge.c
  static char *ngx_http_js_challenge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child) {
      ngx_http_js_challenge_loc_conf_t *prev = parent;
      ngx_http_js_challenge_loc_conf_t *conf = child;
-@@ -147,9 +253,10 @@ static char *ngx_http_js_challenge_merge
+@@ -147,9 +253,10 @@
      ngx_conf_merge_str_value(conf->secret, prev->secret, DEFAULT_SECRET)
      ngx_conf_merge_str_value(conf->html_path, prev->html_path, NULL)
      ngx_conf_merge_str_value(conf->title, prev->title, DEFAULT_TITLE)
@@ -153,7 +151,7 @@ Index: b/ngx_http_js_challenge.c
          return NGX_CONF_ERROR;
      }
  
-@@ -167,7 +274,7 @@ static char *ngx_http_js_challenge_merge
+@@ -167,7 +274,7 @@
  
          int fd = open(path, O_RDONLY, 0);
          if (fd < 0) {
@@ -162,7 +160,7 @@ Index: b/ngx_http_js_challenge.c
                                 strerror(errno));
              close(fd);
              return NGX_CONF_ERROR;
-@@ -178,12 +285,30 @@ static char *ngx_http_js_challenge_merge
+@@ -178,12 +285,30 @@
          *(conf->html+ret) = '\0';
          close(fd);
          if (ret < 0) {
@@ -194,11 +192,11 @@ Index: b/ngx_http_js_challenge.c
      return NGX_CONF_OK;
  }
  
-@@ -334,11 +459,68 @@ int get_cookie(ngx_http_request_t *r, ng
+@@ -334,11 +459,69 @@
      return -1;
  }
  
-+static ngx_int_t ip_whitelist_hit(ngx_http_request_t* r, ngx_http_js_challenge_loc_conf_t* conf)
++static int ip_whitelist_hit(ngx_http_request_t* r, ngx_http_js_challenge_loc_conf_t* conf)
 +{
 +    // Fetch ip address from request
 +    char ipstr[INET6_ADDRSTRLEN];
@@ -215,7 +213,8 @@ Index: b/ngx_http_js_challenge.c
 +
 +        // Iterate throught the IPv4 whitelist
 +        for (size_t i = 0; i < conf->whitelist_length; ++i) {
-+            if ((ipv4.s_addr & conf->whitelist[i].mask) == conf->whitelist[i].addr) {
++            if ((ntohl(ipv4.s_addr) & conf->whitelist[i].mask) == conf->whitelist[i].addr) {
++                ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "[js-challenge]: ipv4: whitelist hit: ip: %s", ipstr);
 +                return 1;
 +	    }
 +	}
@@ -260,11 +259,11 @@ Index: b/ngx_http_js_challenge.c
      ngx_http_js_challenge_loc_conf_t *conf = ngx_http_get_module_loc_conf(r, ngx_http_js_challenge_module);
  
 -    if (!conf->enabled) {
-+    if ( !conf->enabled || (conf->enabled && ip_whitelist_hit(r, conf))) {
++    if ( !conf->enabled || (conf->enabled && ip_whitelist_hit(r, conf) == 1)) {
          return NGX_DECLINED;
      }
  
-@@ -353,14 +535,14 @@ static ngx_int_t ngx_http_js_challenge_h
+@@ -353,14 +536,14 @@
      int ret = get_cookie(r, &cookie_name, &response);
  
      if (ret < 0) {
@@ -281,7 +280,7 @@ Index: b/ngx_http_js_challenge.c
          return serve_challenge(r, challenge, conf->html, conf->title);
      }
  
-@@ -378,7 +560,7 @@ static ngx_int_t ngx_http_js_challenge(n
+@@ -378,7 +561,7 @@
  
      h = ngx_array_push(&main_conf->phases[NGX_HTTP_PRECONTENT_PHASE].handlers);
      if (h == NULL) {
